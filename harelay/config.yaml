@@ -1,6 +1,6 @@
 name: "HARelay"
 description: "Secure remote access to Home Assistant via HARelay"
-version: "1.5.7"
+version: "1.5.8"
 slug: "harelay"
 url: "https://harelay.com"
 
@@ -14,9 +14,9 @@ arch:
   - i386
 
 startup: application
-homeassistant_api: true
+# Only hassio_api: needed to read Home Assistant's port/SSL (/core/info). The add-on never
+# calls HA's API or the auth API itself; requests to HA use the browser's own HA token.
 hassio_api: true
-auth_api: true
 
 # Enable web UI panel
 ingress: true

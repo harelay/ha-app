@@ -9,16 +9,17 @@ Features:
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
+import re
 import signal
 import ssl
 import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
-from urllib.parse import urljoin
 
 try:
     import aiohttp
@@ -77,6 +78,55 @@ def extract_response_headers(resp) -> dict:
 HA_HOST = '127.0.0.1'
 HA_DEFAULT_PORT = 8123
 SUPERVISOR_URL = 'http://supervisor'
+
+# ==================== Input validation ====================
+# Everything below comes from the HARelay server, i.e. ultimately from the internet.
+
+# The web UI is only meant to be reached through Home Assistant ingress. With host_network
+# the port is otherwise open to the whole LAN (unlink/relink without any login).
+INGRESS_PROXY_IP = '172.30.32.2'
+
+SUBDOMAIN_RE = re.compile(r'^[a-z0-9]{2,32}$')
+USER_CODE_RE = re.compile(r'^[A-Z0-9]{4}-[A-Z0-9]{4}$')
+DEVICE_CODE_RE = re.compile(r'^[A-Za-z0-9]{16,128}$')
+WS_PATH_RE = re.compile(r'^/api/websocket$|^/api/hassio_ingress/[A-Za-z0-9_-]+/ws$')
+INGRESS_SESSION_RE = re.compile(r'^[A-Za-z0-9_-]{1,256}$')
+
+# Never forwarded to Home Assistant: proxy headers could fake the client IP for HA's
+# trusted_networks/trusted_proxies, hop-by-hop headers are recalculated by aiohttp.
+SKIP_REQUEST_HEADERS = {
+    'host', 'content-length', 'transfer-encoding', 'accept-encoding', 'connection',
+    'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port',
+    'x-real-ip', 'forwarded',
+}
+
+# Never written to the log
+SECRET_HEADERS = {'authorization', 'cookie'}
+
+
+def is_safe_ha_path(uri) -> bool:
+    """A request URI that can only mean a path on Home Assistant.
+
+    "//host/..." is a network-path reference: joined with HA's URL it points at another
+    host (http://supervisor/, devices on the LAN). Also refuse backslashes right after the
+    first slash, whitespace and control characters.
+    """
+    return (
+        isinstance(uri, str)
+        and uri.startswith('/')
+        and not uri.startswith('//')
+        and not uri.startswith('/\\')
+        and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in uri)
+    )
+
+
+@web.middleware
+async def ingress_only_middleware(request: web.Request, handler):
+    """Only Home Assistant's ingress proxy may use the web UI."""
+    if request.remote != INGRESS_PROXY_IP:
+        logger.warning(f'Web UI: refused request from {request.remote} (only reachable via Home Assistant)')
+        return web.Response(status=403, text='Open HARelay from the Home Assistant sidebar.')
+    return await handler(request)
 
 # Template directory
 TEMPLATE_DIR = Path(__file__).parent / 'templates'
@@ -211,17 +261,17 @@ class HARelayAddon:
 
         expires_in = max(0, int(self.code_expires_at - time.time()))
 
-        html = await load_template('pairing')
-        html = html.replace('{{USER_CODE}}', self.user_code or 'Loading...')
-        html = html.replace('{{VERIFICATION_URL}}', f'{self.server_url}/link')
-        html = html.replace('{{EXPIRES_IN}}', str(expires_in))
+        page = await load_template('pairing')
+        page = page.replace('{{USER_CODE}}', html.escape(self.user_code or 'Loading...'))
+        page = page.replace('{{VERIFICATION_URL}}', html.escape(f'{self.server_url}/link'))
+        page = page.replace('{{EXPIRES_IN}}', str(expires_in))
 
-        return web.Response(text=html, content_type='text/html')
+        return web.Response(text=page, content_type='text/html')
 
     async def handle_unlinked_page(self, request: web.Request) -> web.Response:
         """Show unlinked page with option to start pairing."""
-        html = await load_template('unlinked')
-        return web.Response(text=html, content_type='text/html')
+        page = await load_template('unlinked')
+        return web.Response(text=page, content_type='text/html')
 
     async def handle_status_page(self, request: web.Request) -> web.Response:
         """Show connection status page."""
@@ -238,15 +288,16 @@ class HARelayAddon:
             status_class, emoji, title = 'disconnected', '✗', 'Disconnected'
             subtitle = self.status_message or 'Tunnel is not connected'
 
-        html = await load_template('status')
-        html = html.replace('{{STATUS_CLASS}}', status_class)
-        html = html.replace('{{STATUS_EMOJI}}', emoji)
-        html = html.replace('{{STATUS_TITLE}}', title)
-        html = html.replace('{{STATUS_SUBTITLE}}', subtitle)
-        html = html.replace('{{SUBDOMAIN}}', self.subdomain)
-        html = html.replace('{{SERVER_URL}}', self.server_url)
+        # Escape everything: status messages and the subdomain come from the server
+        page = await load_template('status')
+        page = page.replace('{{STATUS_CLASS}}', html.escape(status_class))
+        page = page.replace('{{STATUS_EMOJI}}', html.escape(emoji))
+        page = page.replace('{{STATUS_TITLE}}', html.escape(title))
+        page = page.replace('{{STATUS_SUBTITLE}}', html.escape(subtitle))
+        page = page.replace('{{SUBDOMAIN}}', html.escape(self.subdomain))
+        page = page.replace('{{SERVER_URL}}', html.escape(self.server_url))
 
-        return web.Response(text=html, content_type='text/html')
+        return web.Response(text=page, content_type='text/html')
 
     async def handle_api_status(self, request: web.Request) -> web.Response:
         """API endpoint for status polling."""
@@ -379,6 +430,15 @@ class HARelayAddon:
                     self.status_message = 'Rate limit exceeded, please try again later'
                     return
 
+                if not (DEVICE_CODE_RE.match(str(data.get('device_code', '')))
+                        and USER_CODE_RE.match(str(data.get('user_code', '')))
+                        and isinstance(data.get('expires_in'), int) and isinstance(data.get('interval'), int)
+                        and data['interval'] > 0):
+                    logger.error('Pairing: unexpected response from server')
+                    self.status = 'error'
+                    self.status_message = 'Unexpected response from HARelay, please try again later'
+                    return
+
                 self.device_code = data['device_code']
                 self.user_code = data['user_code']
                 expires_in = data['expires_in']
@@ -403,6 +463,12 @@ class HARelayAddon:
                             data = await resp.json()
 
                         if data.get('status') == 'linked':
+                            if not (SUBDOMAIN_RE.match(str(data.get('subdomain', '')))
+                                    and isinstance(data.get('token'), str) and data['token']):
+                                logger.error('Pairing: server sent an invalid subdomain or token')
+                                self.status = 'error'
+                                self.status_message = 'Unexpected response from HARelay, please relink'
+                                return
                             logger.info('Pairing successful!')
                             self.subdomain = data['subdomain']
                             self.token = data['token']
@@ -500,7 +566,7 @@ class HARelayAddon:
         """Start the app."""
         logger.info('Starting web server on port 8099...')
 
-        app = web.Application()
+        app = web.Application(middlewares=[ingress_only_middleware])
         app.router.add_get('/', self.handle_index)
         app.router.add_get('/api/status', self.handle_api_status)
         app.router.add_post('/api/unlink', self.handle_api_unlink)
@@ -836,16 +902,24 @@ class TunnelClient:
         if body and not isinstance(body, bytes):
             body = body.encode() if isinstance(body, str) else bytes(body)
 
-        url = urljoin(self.ha_http_url, uri)
-        skip_headers = {'host', 'content-length', 'transfer-encoding', 'accept-encoding'}
-        filtered_headers = {k: v for k, v in headers.items() if k.lower() not in skip_headers}
+        if headers == []:
+            headers = {}  # PHP packs an empty array as a list, not a map
+        if not is_safe_ha_path(uri) or not isinstance(headers, dict):
+            logger.warning(f'Refused request with invalid URI: {uri!r}')
+            await self.send({
+                'type': 'response',
+                'request_id': request_id,
+                'status_code': 400,
+                'headers': {'Content-Type': 'text/plain'},
+                'body': b'Bad Request',
+            })
+            return
 
-        if not uri.startswith('/auth/'):
-            original_auth = headers.get('Authorization') or headers.get('authorization')
-            if original_auth:
-                filtered_headers['Authorization'] = original_auth
-            elif self.supervisor_token:
-                filtered_headers['Authorization'] = f'Bearer {self.supervisor_token}'
+        # Plain concatenation, never urljoin: the URI must stay a path on Home Assistant.
+        # The browser's own Authorization header (HA token) is forwarded as is; the add-on
+        # never adds credentials of its own (the Supervisor token must not leave the add-on).
+        url = self.ha_http_url.rstrip('/') + uri
+        filtered_headers = {k: v for k, v in headers.items() if k.lower() not in SKIP_REQUEST_HEADERS}
 
         is_streaming = '/follow' in uri or headers.get('Accept') == 'text/event-stream'
         is_cacheable = method == 'GET' and any(uri.startswith(p) for p in self.CACHE_PATHS)
@@ -868,7 +942,7 @@ class TunnelClient:
         # Debug: log exact headers being sent to HA
         logger.info(f'REQ START {uri}')
         for hk, hv in filtered_headers.items():
-            hv_str = str(hv)
+            hv_str = '[redacted]' if hk.lower() in SECRET_HEADERS else str(hv)
             logger.info(f'  HDR {hk}: {hv_str[:120]}{"..." if len(hv_str) > 120 else ""}')
         status_code = None
         response_bytes = None
@@ -960,13 +1034,20 @@ class TunnelClient:
         path = message.get('path', '/api/websocket')
         ingress_session = message.get('ingress_session')
 
+        # Only HA's own WebSocket endpoints; the path is appended to HA's URL
+        if (not isinstance(stream_id, str) or not isinstance(path, str) or not WS_PATH_RE.match(path)
+                or (ingress_session is not None and not (isinstance(ingress_session, str) and INGRESS_SESSION_RE.match(ingress_session)))):
+            logger.warning(f'Refused WebSocket open for invalid path: {path!r}')
+            await self.send({'type': 'ws_closed', 'stream_id': stream_id, 'error': 'invalid path'})
+            return
+
         lock = await self._get_stream_lock(stream_id)
         async with lock:
             self.ws_pending[stream_id] = []
 
         try:
             if ingress_session:
-                logger.info(f'WS OPEN {path} (ingress, session={ingress_session[:20]}...)')
+                logger.info(f'WS OPEN {path} (ingress)')
 
                 ws_headers = [('Cookie', f'ingress_session={ingress_session}')]
                 ha_ws = await websockets.connect(
@@ -1083,6 +1164,9 @@ class TunnelClient:
         """Handle subdomain change notification from server."""
         old_subdomain = message.get('old_subdomain')
         new_subdomain = message.get('new_subdomain')
+        if not isinstance(new_subdomain, str) or not SUBDOMAIN_RE.match(new_subdomain):
+            logger.error(f'Ignoring invalid subdomain change: {new_subdomain!r}')
+            return
         logger.info(f'Subdomain changed: {old_subdomain} -> {new_subdomain}')
 
         self.subdomain = new_subdomain

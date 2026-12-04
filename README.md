@@ -71,7 +71,7 @@ The app asks the Supervisor which port Home Assistant listens on and whether SSL
 
 ## Web UI
 
-The app provides a web UI accessible from the Home Assistant sidebar:
+The app provides a web UI accessible from the Home Assistant sidebar (only through Home Assistant: direct requests to port 8099 from the network are refused):
 
 - **Pairing Page**: Shows pairing code and instructions
 - **Status Page**: Shows connection status and remote URL
@@ -83,6 +83,9 @@ The app provides a web UI accessible from the Home Assistant sidebar:
 - Connection tokens are never exposed after initial pairing
 - The app only makes outbound connections
 - Credentials are stored securely in Home Assistant's configuration
+- Requests from HARelay only reach Home Assistant itself: plain paths on HA, its WebSocket API and ingress. Anything else (other hosts, the Supervisor, devices on your network) is refused
+- The app never adds credentials of its own to requests: Home Assistant's login always applies
+- Minimal permissions: only `hassio_api`, to detect Home Assistant's port and SSL setting
 
 ## Troubleshooting
 
