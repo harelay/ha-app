@@ -435,11 +435,21 @@ class HARelayAddon:
         """Called when server notifies us of a subdomain change."""
         self.subdomain = new_subdomain
 
+    # The server rejected our token: it was regenerated or the connection deleted. Retrying
+    # won't help until the user relinks, so back off: 30s, 60s, 120s, ... up to 10 minutes.
+    AUTH_REJECTED_ERRORS = ('Invalid credentials', 'Missing credentials')
+    AUTH_RETRY_BASE = 30
+    AUTH_RETRY_MAX = 600
+    RECONNECT_DELAY = 5
+
     async def run_tunnel(self):
         """Main tunnel loop with reconnection."""
         self.status = 'connecting'
+        auth_failures = 0
 
         while self.running and self.is_configured:
+            delay = self.RECONNECT_DELAY
+
             ha_port, ha_ssl = await detect_ha_endpoint(self.config, self.supervisor_token)
             logger.info(f'Home Assistant at {"https" if ha_ssl else "http"}://{HA_HOST}:{ha_port}')
 
@@ -454,11 +464,21 @@ class HARelayAddon:
 
             try:
                 if await tunnel.connect():
+                    auth_failures = 0
                     self.status = 'connected'
                     logger.info(f'Connected - https://{self.subdomain}.harelay.com')
                     await tunnel.run()
                     self.status = 'disconnected'
                     self.status_message = 'Connection lost'
+                elif tunnel.last_error in self.AUTH_REJECTED_ERRORS:
+                    auth_failures += 1
+                    delay = min(self.AUTH_RETRY_BASE * 2 ** (auth_failures - 1), self.AUTH_RETRY_MAX)
+                    self.status = 'disconnected'
+                    self.status_message = (
+                        'HARelay rejected this device (the token was regenerated or the connection deleted). '
+                        'Click "Relink Device" to pair again.'
+                    )
+                    logger.warning(f'Authentication rejected by server: {tunnel.last_error}')
                 else:
                     self.status = 'disconnected'
                     self.status_message = tunnel.last_error or 'Connection failed'
@@ -471,8 +491,8 @@ class HARelayAddon:
 
             # Only reconnect if still running
             if self.running and self.is_configured:
-                logger.info('Reconnecting in 5 seconds...')
-                await asyncio.sleep(5)
+                logger.info(f'Reconnecting in {delay} seconds...')
+                await asyncio.sleep(delay)
 
     # ==================== Main ====================
 

@@ -7,7 +7,7 @@ Secure remote access to your Home Assistant via HARelay.
 - **Easy Setup**: Device pairing via web UI - no manual configuration needed
 - **Secure Tunnel**: WebSocket-based encrypted connection
 - **WebSocket Proxying**: Full support for Home Assistant's real-time features
-- **Auto-reconnect**: Automatic reconnection with status display
+- **Auto-reconnect**: Automatic reconnection with status display (backs off up to 10 minutes if HARelay rejects the device; relink to fix)
 
 ## Installation
 
