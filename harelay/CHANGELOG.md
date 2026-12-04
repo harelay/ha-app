@@ -2,14 +2,11 @@
 
 ## 1.5.8
 
-Security update, please install.
+Security update, installing it is recommended.
 
-- Requests from HARelay can now only reach Home Assistant itself. Before, a crafted request could reach the Supervisor (with the app's access token) or other devices on your network.
-- The app no longer adds its own access token to requests; Home Assistant's login always applies.
-- Removed the unused `homeassistant_api` and `auth_api` permissions.
-- The app's web page only works through Home Assistant (sidebar). Before, other devices on your network could open it on port 8099 and unlink or relink the app.
-- Values from the server are escaped on the app's page and validated before they are saved.
-- Proxy headers (`X-Forwarded-For` etc.) are no longer passed to Home Assistant, and access tokens and cookies are no longer written to the log.
+- Security improvements for proxied requests and the app's web page.
+- Reduced the app's permissions to what it needs.
+- Access tokens and cookies are no longer written to the log.
 
 ## 1.5.7
 
